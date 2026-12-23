@@ -59,9 +59,36 @@ local state = {
     speedOn = false, speedVal = 90,
     jumpOn = false, jumpVal = 110,
     infJump = false,
+    farmRun = false, farmWild = true, farmDelay = 0.28,
+    espTracers = false,
+}
+
+local spinStatus = nil
+local spinLastRequest = 0
+
+local farm = {
+    running = false,
+    busy = false,
+    stolen = 0,
+    placed = 0,
+    wildPicked = 0,
+    fails = 0,
+    retryAt = 0,
+    skipUntil = {},
 }
 
 getgenv().DrillBlocksState = state
+getgenv().DrillBlocksFarm = farm
+
+-- Spin wheel status tracker (stops burning requests when out of spins)
+pcall(function()
+    local ev = RE:WaitForChild("SpinWheelData", 10)
+    if ev then
+        ev.OnClientEvent:Connect(function(a)
+            if type(a) == "table" then spinStatus = a end
+        end)
+    end
+end)
 
 local function getRoot()
     local ch = LocalPlayer.Character
@@ -105,35 +132,43 @@ end
 
 -- Owned base detection --------------------------------------------------------
 local ownedBases = {}
+local ownedSet = {}
 local lastOwnedScan = 0
 
-local function refreshOwnedBases()
+local function baseOwnedByLocal(b)
+    local uidStr = tostring(LocalPlayer.UserId)
+    local gui = b:FindFirstChild("BaseLevelGui", true)
+    if not gui then
+        local lvl = b:FindFirstChild("Level")
+        local sg = lvl and lvl:FindFirstChildWhichIsA("SurfaceGui", true)
+        gui = sg
+    end
+    local o = gui and gui:GetAttribute("Owner")
+    if o ~= nil then
+        local s = tostring(o)
+        return s == uidStr or s == LocalPlayer.Name
+    end
+    local data = b:FindFirstChild("Data")
+    local vs = data and data:FindFirstChild("Owner")
+    if vs and (vs.Value == uidStr or vs.Value == LocalPlayer.Name) then return true end
+    return false
+end
+
+local function refreshOwnedBases(force)
     local now = os.clock()
-    if now - lastOwnedScan < 3 and #ownedBases > 0 then return end
+    if not force and now - lastOwnedScan < 4 and #ownedBases > 0 then return end
     lastOwnedScan = now
     local bases = workspace:FindFirstChild("Bases")
     if not bases then return end
-    local uidStr = tostring(LocalPlayer.UserId)
-    local found = {}
+    local found, set = {}, {}
     for _, b in ipairs(bases:GetChildren()) do
-        local mine = false
-        local ok, desc = pcall(function() return b:GetDescendants() end)
-        if ok then
-            for _, d in ipairs(desc) do
-                local o = d:GetAttribute("Owner")
-                if o == LocalPlayer.UserId or o == uidStr or o == LocalPlayer.Name then
-                    mine = true
-                    break
-                end
-                if d:IsA("StringValue") and d.Name == "Owner" and (d.Value == LocalPlayer.Name or d.Value == uidStr) then
-                    mine = true
-                    break
-                end
-            end
+        if baseOwnedByLocal(b) then
+            found[#found + 1] = b
+            set[b] = true
         end
-        if mine then found[#found + 1] = b end
     end
     ownedBases = found
+    ownedSet = set
 end
 
 local function collectOwnedCash()
@@ -158,8 +193,224 @@ local function collectOwnedCash()
     return fired
 end
 
+-- BRUTAL AUTO FARM HELPERS -----------------------------------------------------
+local function getBackpack()
+    return LocalPlayer:FindFirstChildOfClass("Backpack")
+end
+
+local function getCarriedTool()
+    local ch = LocalPlayer.Character
+    if ch then
+        local t = ch:FindFirstChildOfClass("Tool")
+        if t then return t, "hand" end
+    end
+    local bp = getBackpack()
+    if bp then
+        for _, c in ipairs(bp:GetChildren()) do
+            if c:IsA("Tool") then return c, "backpack" end
+        end
+    end
+    return nil, nil
+end
+
+local function slotAttachment(slot)
+    local sp = slot:FindFirstChild("Spawn")
+    return sp, sp and sp:FindFirstChild("Attachment")
+end
+
+local function findStealTarget()
+    if #ownedBases == 0 or os.clock() - lastOwnedScan > 4 then refreshOwnedBases(true) end
+    local bases = workspace:FindFirstChild("Bases")
+    if not bases then return nil end
+    local fallback
+    local now = os.clock()
+    for _, b in ipairs(bases:GetChildren()) do
+        if not ownedSet[b] then
+            local gui = b:FindFirstChild("BaseLevelGui", true)
+            local owner = gui and gui:GetAttribute("Owner")
+            local occupied = owner ~= nil and tostring(owner) ~= ""
+            local slots = b:FindFirstChild("Slots")
+            if slots then
+                for _, s in ipairs(slots:GetChildren()) do
+                    local sp, at = slotAttachment(s)
+                    local st = at and at:FindFirstChild("StealProximityPrompt")
+                    if sp and st and st.Enabled and (farm.skipUntil[st] or 0) <= now then
+                        if occupied then
+                            return st, s, b
+                        elseif not fallback then
+                            fallback = { st, s, b }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if fallback then return fallback[1], fallback[2], fallback[3] end
+    return nil
+end
+
+local function findPlaceTarget()
+    if #ownedBases == 0 or os.clock() - lastOwnedScan > 4 then refreshOwnedBases(true) end
+    for _, b in ipairs(ownedBases) do
+        local slots = b:FindFirstChild("Slots")
+        if slots then
+            for _, s in ipairs(slots:GetChildren()) do
+                local sp, at = slotAttachment(s)
+                local pl = at and at:FindFirstChild("PlaceProximityPrompt")
+                local num = tonumber(s.Name)
+                if sp and pl and pl.Enabled and (not num or num <= 100) then
+                    return pl, s, sp, b
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function findWildTarget()
+    local items = workspace:FindFirstChild("Items")
+    if not items then return nil end
+    local now = os.clock()
+    for _, m in ipairs(items:GetChildren()) do
+        if m:IsA("Model") then
+            local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if pr and pr.Enabled and (farm.skipUntil[pr] or 0) <= now then
+                local ok, pos = pcall(function() return m:GetPivot().Position end)
+                if ok and pos then return pr, m, pos end
+            end
+        end
+    end
+    return nil
+end
+
+local function triggerPrompt(pr)
+    local fn = fireproximityprompt
+    if type(fn) ~= "function" or not pr then return false end
+    local ok, err = pcall(fn, pr)
+    if not ok then farm.lastErr = tostring(err) end
+    return ok
+end
+
+local function teleportRoot(dest)
+    local root = getRoot()
+    if not root then return false end
+    local ok = pcall(function() root.CFrame = CFrame.new(dest) end)
+    return ok
+end
+
+local function moveNear(part, extraY)
+    return teleportRoot(part.Position + Vector3.new(0, extraY or 4.5, 0))
+end
+
+local function equipBackpackTool()
+    -- key 1 is the game's own equip path (verified). Only works when Roblox is focused.
+    local active = true
+    pcall(function() active = (type(isrbxactive) ~= "function") or isrbxactive() end)
+    if active and type(keypress) == "function" then
+        pcall(function() keypress(49) end)
+        task.wait(0.1)
+        if type(keyrelease) == "function" then pcall(function() keyrelease(49) end) end
+        task.wait(0.3)
+    end
+end
+
+local function bumpFail()
+    farm.fails = farm.fails + 1
+    if farm.fails >= 3 then
+        farm.retryAt = os.clock() + math.min(30, 2 + farm.fails)
+    end
+end
+
+function farm.step()
+    if farm.busy then return end
+    if farm.retryAt and os.clock() < farm.retryAt then return end
+    farm.busy = true
+    local ok, err = pcall(function()
+        local delay = state.farmDelay
+        refreshOwnedBases()
+        local tool, where = getCarriedTool()
+        if tool then
+            if where == "backpack" then
+                equipBackpackTool()
+                tool, where = getCarriedTool()
+            end
+            local pl, slot, sp = findPlaceTarget()
+            if not pl or not sp then
+                bumpFail()
+                return
+            end
+            moveNear(sp, 4.5)
+            task.wait(delay)
+            if not pl.Enabled then
+                -- prompt state may have updated; retry once at new position
+                local pl2, _, sp2 = findPlaceTarget()
+                if pl2 and sp2 then
+                    moveNear(sp2, 4.5)
+                    task.wait(delay)
+                    pl = pl2
+                end
+            end
+            triggerPrompt(pl)
+            task.wait(delay + 0.3)
+            if not getCarriedTool() then
+                farm.placed = farm.placed + 1
+                farm.fails = 0
+                farm.retryAt = 0
+            else
+                bumpFail()
+            end
+            return
+        end
+        local st, slot, base = findStealTarget()
+        if st and slot then
+            local sp = slot:FindFirstChild("Spawn")
+            if sp then
+                moveNear(sp, 4.5)
+                task.wait(delay)
+                triggerPrompt(st)
+                task.wait(delay + 0.28)
+                if getCarriedTool() then
+                    farm.stolen = farm.stolen + 1
+                    farm.fails = 0
+                    farm.retryAt = 0
+                else
+                    farm.skipUntil[st] = os.clock() + 12
+                    bumpFail()
+                end
+            else
+                bumpFail()
+            end
+            return
+        end
+        if state.farmWild then
+            local pr, model, pos = findWildTarget()
+            if pr and pos then
+                teleportRoot(pos + Vector3.new(0, 4.2, 0))
+                task.wait(delay)
+                triggerPrompt(pr)
+                task.wait(delay + 0.35)
+                if getCarriedTool() then
+                    farm.wildPicked = farm.wildPicked + 1
+                    farm.fails = 0
+                    farm.retryAt = 0
+                else
+                    farm.skipUntil[pr] = os.clock() + 12
+                    bumpFail()
+                end
+            else
+                bumpFail()
+            end
+        else
+            bumpFail()
+        end
+    end)
+    if not ok then farm.lastErr = tostring(err) end
+    farm.busy = false
+end
+
 -- Title -----------------------------------------------------------------------
 local farmTab = window:CreateTab({ name = "Money Farm" })
+local autoFarmTab = window:CreateTab({ name = "Brutal Auto Farm" })
 local playerTab = window:CreateTab({ name = "Player" })
 local espTab = window:CreateTab({ name = "Brainrot ESP" })
 local toolTab = window:CreateTab({ name = "Remotes & Shovels" })
@@ -168,12 +419,19 @@ local toolTab = window:CreateTab({ name = "Remotes & Shovels" })
 farmTab:CreateSection({ name = "Cash Printer (working exploit)" })
 
 farmTab:CreateToggle({
-    name = "Spin Wheel Rapid Fire",
-    description = "Fires SpinWheel:FireServer(true) every interval. Instantly cashes out all PaidSpins + free spins (verified: ~5 spins paid 10M+). Free spin regenerates on a ~22 min cooldown, so this is not infinite by itself.",
+    name = "Spin Wheel Smart Rapid Fire",
+    description = "Reads SpinWheelData and fires SpinWheel(true) only while PaidSpins > 0 or a free spin is ready, then idles until the free spin recharges (~22 min). No wasted spam.",
     value = false,
     callback = function(enable)
         state.spin = enable
-        if enable then notify("Spin Wheel", "Rapid fire ON - burning available spins", 2) else notify("Spin Wheel", "Rapid fire OFF", 2) end
+        if enable then
+            spinStatus = nil
+            spinLastRequest = os.clock()
+            fire("RequestSpinWheelData")
+            notify("Spin Wheel", "Smart rapid fire ON - burning available spins", 2)
+        else
+            notify("Spin Wheel", "Rapid fire OFF", 2)
+        end
     end,
 })
 
@@ -325,6 +583,96 @@ farmTab:CreateButton({
     end,
 })
 
+-- BRUTAL AUTO FARM ------------------------------------------------------------
+autoFarmTab:CreateSection({ name = "Brainrot Steal & Place Loop (teleport + prompts)" })
+
+autoFarmTab:CreateToggle({
+    name = "Auto Steal & Place Brainrots",
+    description = "Teleports to other plots' enabled StealProximityPrompts, steals their brainrots with fireproximityprompt, then teleports to your base and triggers PlaceProximityPrompt in an empty slot. Loops forever.",
+    value = false,
+    callback = function(enable)
+        state.farmRun = enable
+        farm.nextNotify = farm.stolen + farm.placed + 5
+        if enable then
+            notify("Brutal Auto Farm", "ON - stealing and placing brainrots", 3)
+        else
+            notify("Brutal Auto Farm", "OFF", 2)
+        end
+    end,
+})
+
+autoFarmTab:CreateSlider({
+    name = "Teleport Settle Delay",
+    description = "Wait after teleporting before firing the prompt. 0.25-0.35 is the sweet spot.",
+    range = { 0.15, 1.0 },
+    increment = 0.05,
+    value = state.farmDelay,
+    suffix = " s",
+    callback = function(value)
+        state.farmDelay = value
+    end,
+})
+
+autoFarmTab:CreateToggle({
+    name = "Wild Brainrot Fallback",
+    description = "When no foreign plot has stealable brainrots, teleport to wild brainrots in workspace.Items and fire their Carry prompt. May be rejected if your carry slots are full.",
+    value = true,
+    callback = function(enable)
+        state.farmWild = enable
+    end,
+})
+
+autoFarmTab:CreateButton({
+    name = "Run One Farm Cycle",
+    description = "Steal/place one brainrot right now (or attempt a wild pickup).",
+    callback = function()
+        task.spawn(function()
+            farm.step()
+            notify("Farm Cycle", "stolen=" .. farm.stolen .. " placed=" .. farm.placed .. " wild=" .. farm.wildPicked .. " fails=" .. farm.fails, 3)
+        end)
+    end,
+})
+
+autoFarmTab:CreateButton({
+    name = "Place Carried Brainrot Now",
+    description = "Teleports to your base and fires the Place prompt.",
+    callback = function()
+        task.spawn(function()
+            local tool, where = getCarriedTool()
+            if not tool then notify("Place", "Nothing carried.", 2) return end
+            if where == "backpack" then equipBackpackTool() end
+            local pl, slot, sp = findPlaceTarget()
+            if not pl then notify("Place", "No empty eligible slot with Place prompt enabled.", 3) return end
+            moveNear(sp, 4.5)
+            task.wait(state.farmDelay)
+            triggerPrompt(pl)
+            task.wait(state.farmDelay + 0.3)
+            local left = getCarriedTool()
+            notify("Place", (left and "Still carrying " or "Placed on slot ") .. (left and left.Name or slot.Name), 3)
+        end)
+    end,
+})
+
+autoFarmTab:CreateButton({
+    name = "Print Farm Stats",
+    description = "Shows stolen, placed, wild picked and failure counts.",
+    callback = function()
+        notify("Farm Stats", "stolen=" .. farm.stolen .. " · placed=" .. farm.placed .. " · wild=" .. farm.wildPicked .. " · fails=" .. farm.fails, 5)
+    end,
+})
+
+autoFarmTab:CreateSection({ name = "Auto Equip / Notes" })
+
+autoFarmTab:CreateButton({
+    name = "Equip Backpack Brainrot (Key 1)",
+    description = "Sends the 1 hotkey so the game equips the brainrot Tool sitting in your Backpack. Requires Roblox window focused.",
+    callback = function()
+        equipBackpackTool()
+        local tool = getCarriedTool()
+        notify("Equip", tool and ("Now holding " .. tool.Name) or "No Tool in hand/backpack", 3)
+    end,
+})
+
 -- PLAYER ----------------------------------------------------------------------
 playerTab:CreateSection({ name = "Movement" })
 
@@ -447,6 +795,7 @@ playerTab:CreateButton({
 
 -- ESP -------------------------------------------------------------------------
 local espLabels = {}
+local espLines = {}
 local espRenderConn = nil
 
 local function mutationColor(mut)
@@ -465,6 +814,10 @@ local function clearEsp()
         pcall(function() lbl.Visible = false; lbl:Remove() end)
     end
     espLabels = {}
+    for _, ln in pairs(espLines) do
+        pcall(function() ln.Visible = false; ln:Remove() end)
+    end
+    espLines = {}
 end
 
 local function updateEsp()
@@ -509,6 +862,25 @@ local function updateEsp()
                             lbl.Color = color
                             lbl.Position = Vector2.new(screen.X, screen.Y)
                             lbl.Visible = true
+                            if state.espTracers then
+                                local line = espLines[m]
+                                if not line then
+                                    local ok3, createdLine = pcall(function() return Drawing.new("Line") end)
+                                    if ok3 and createdLine then
+                                        createdLine.Thickness = 1.5
+                                        createdLine.Transparency = 0.65
+                                        espLines[m] = createdLine
+                                        line = createdLine
+                                    end
+                                end
+                                if line then
+                                    local vp = cam.ViewportSize
+                                    line.From = Vector2.new(vp.X * 0.5, vp.Y)
+                                    line.To = Vector2.new(screen.X, screen.Y)
+                                    line.Color = color
+                                    line.Visible = true
+                                end
+                            end
                         end
                     end
                 end
@@ -518,6 +890,11 @@ local function updateEsp()
     for m, lbl in pairs(espLabels) do
         if not seen[m] then
             pcall(function() lbl.Visible = false end)
+        end
+    end
+    for m, line in pairs(espLines) do
+        if not seen[m] or not state.espTracers then
+            pcall(function() line.Visible = false end)
         end
     end
 end
@@ -531,6 +908,18 @@ espTab:CreateToggle({
     callback = function(enable)
         state.esp = enable
         if not enable then clearEsp() end
+    end,
+})
+
+espTab:CreateToggle({
+    name = "ESP Tracers",
+    description = "Draws a line from the bottom-center of your screen to every highlighted brainrot.",
+    value = false,
+    callback = function(enable)
+        state.espTracers = enable
+        if not enable then
+            for _, line in pairs(espLines) do pcall(function() line.Visible = false end) end
+        end
     end,
 })
 
@@ -647,13 +1036,61 @@ toolTab:CreateButton({
     end,
 })
 
+toolTab:CreateSection({ name = "Dev Tools" })
+
+toolTab:CreateButton({
+    name = "Check Cobalt Spy",
+    description = "Cobalt is a remote spy for inspecting FireServer calls. Checks if it is loaded in this executor.",
+    callback = function()
+        local C = getgenv().Cobalt
+        if C then
+            notify("Cobalt", "Loaded · version " .. tostring(C.version or "?") .. " · shared logs=" .. tostring(C.shared and C.shared.Logs and "yes" or "no"), 4)
+        else
+            notify("Cobalt", "Not loaded. Press 'Load Cobalt Spy' to inject it.", 4)
+        end
+    end,
+})
+
+toolTab:CreateButton({
+    name = "Load Cobalt Spy",
+    description = "Loads KrakenM0dz/Cobalt-Spy-Reimagined from GitHub raw. Dev-only: hooks remotes and may lower FPS; use for finding new exploits.",
+    callback = function()
+        if getgenv().Cobalt then notify("Cobalt", "Already loaded", 3) return end
+        task.spawn(function()
+            local ok, err = pcall(function()
+                loadstring(game:HttpGet("https://raw.githubusercontent.com/KrakenM0dz/Cobalt-Spy-Reimagined/refs/heads/main/Cobalt", true))()
+            end)
+            if ok then notify("Cobalt", "Loaded remote spy. Check your screen.", 4) else notify("Cobalt", "Load failed: " .. tostring(err), 5) end
+        end)
+    end,
+})
+
 -- BACKGROUND LOOPS ------------------------------------------------------------
 task.spawn(function()
     while true do
         if state.spin then
-            fire("SpinWheel", true)
+            local now = os.clock()
+            if now - spinLastRequest > 2 then
+                fire("RequestSpinWheelData")
+                spinLastRequest = now
+            end
+            local canSpin = false
+            if spinStatus then
+                local paid = tonumber(spinStatus.PaidSpins) or 0
+                if paid > 0 or spinStatus.FreeAvailable == true then canSpin = true end
+            else
+                canSpin = true
+            end
+            if canSpin then
+                fire("SpinWheel", true)
+                if spinStatus and (tonumber(spinStatus.PaidSpins) or 0) > 0 then
+                    spinStatus.PaidSpins = (tonumber(spinStatus.PaidSpins) or 0) - 1
+                elseif spinStatus and spinStatus.FreeAvailable == true then
+                    spinStatus.FreeAvailable = false
+                end
+            end
         end
-        task.wait(state.spin and state.spinInterval or 0.2)
+        task.wait(state.spin and state.spinInterval or 0.25)
     end
 end)
 
@@ -715,6 +1152,20 @@ task.spawn(function()
     end
 end)
 
+task.spawn(function()
+    while true do
+        if state.farmRun then
+            farm.step()
+            local total = farm.stolen + farm.placed
+            if total >= (farm.nextNotify or 5) then
+                farm.nextNotify = total + 5
+                notify("Auto Farm", "Stolen " .. farm.stolen .. " · Placed " .. farm.placed .. " · Money " .. fmtMoney(readMoney()), 3)
+            end
+        end
+        task.wait(state.farmRun and 0.05 or 0.3)
+    end
+end)
+
 UserInputService.JumpRequest:Connect(function()
     if state.infJump then
         local hum, ch = getHumanoid()
@@ -730,6 +1181,12 @@ getgenv().DrillBlocksDebug = {
     readMoney = readMoney,
     updateEsp = updateEsp,
     clearEsp = clearEsp,
+    farm = farm,
+    getCarriedTool = getCarriedTool,
+    findStealTarget = findStealTarget,
+    findPlaceTarget = findPlaceTarget,
+    findWildTarget = findWildTarget,
+    refreshSpinStatus = function() fire("RequestSpinWheelData") end,
 }
 
-notify("BRUTAL loaded", "Money Farm: rapid-fire Spin Wheel, Auto Collect Own Pads, Auto Buy Strength. Brainrot ESP + teleport + movement cheats ready.", 6)
+notify("BRUTAL loaded", "Auto Farm: teleport-steal brainrots from enemy plots, place on yours, collect your pads. Smart Spin + ESP tracers + Cobalt loader ready.", 6)
